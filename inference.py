@@ -3,16 +3,17 @@ import torch
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, confusion_matrix
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, confusion_matrix, classification_report
 import matplotlib.pyplot as plt
 import seaborn as sns
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 from datetime import datetime
 import json
 import glob
+import argparse
 
 import config
-from dataset import get_full_dataset_loader
+from dataset import get_full_dataset_loader, read_csv_with_encoding
 from model import load_model
 
 
@@ -41,14 +42,16 @@ def run_inference(model, data_loader, device):
     all_predictions = [np.concatenate(p, axis=0) for p in all_predictions]
     all_targets = [np.concatenate(t, axis=0) for t in all_targets]
     
+    def softmax(x, axis=1):
+        e_x = np.exp(x - np.max(x, axis=axis, keepdims=True))
+        return e_x / np.sum(e_x, axis=axis, keepdims=True)
+    
     pred_labels = [np.argmax(p, axis=1) for p in all_predictions]
-    target_labels = [np.argmax(t, axis=1) for t in all_targets]
+    pred_probs = [softmax(p, axis=1) for p in all_predictions]
+    target_labels = [t for t in all_targets]
+    valid_masks = [t >= 0 for t in all_targets]
     
-    valid_masks = []
-    for t in all_targets:
-        valid_masks.append(t.sum(axis=1) > 0)
-    
-    return pred_labels, target_labels, valid_masks, all_image_names
+    return pred_labels, pred_probs, target_labels, valid_masks, all_image_names
 
 
 def compute_all_metrics(pred_labels, target_labels, valid_masks):
@@ -58,7 +61,8 @@ def compute_all_metrics(pred_labels, target_labels, valid_masks):
         if mask.sum() == 0:
             all_metrics.append({
                 'accuracy': 0.0,
-                'f1': 0.0,
+                'f1_weighted': 0.0,
+                'f1_macro': 0.0,
                 'precision': 0.0,
                 'recall': 0.0,
                 'valid_samples': 0
@@ -70,7 +74,8 @@ def compute_all_metrics(pred_labels, target_labels, valid_masks):
         
         metrics = {
             'accuracy': accuracy_score(target_valid, pred_valid),
-            'f1': f1_score(target_valid, pred_valid, average='weighted', zero_division=0),
+            'f1_weighted': f1_score(target_valid, pred_valid, average='weighted', zero_division=0),
+            'f1_macro': f1_score(target_valid, pred_valid, average='macro', zero_division=0),
             'precision': precision_score(target_valid, pred_valid, average='weighted', zero_division=0),
             'recall': recall_score(target_valid, pred_valid, average='weighted', zero_division=0),
             'valid_samples': int(mask.sum())
@@ -113,24 +118,24 @@ def save_confusion_matrices(pred_labels, target_labels, valid_masks, output_dir)
         plt.close()
 
 
-def save_predictions(pred_labels, target_labels, valid_masks, image_names, output_dir):
+def save_predictions(pred_labels, pred_probs, target_labels, valid_masks, image_names, output_dir):
     predictions_data = []
     
     for idx, img_name in enumerate(image_names):
         row = {'image_name': img_name}
         
-        for i, (pred, target, mask) in enumerate(zip(pred_labels, target_labels, valid_masks)):
+        for i, (pred, prob, target, mask) in enumerate(zip(pred_labels, pred_probs, target_labels, valid_masks)):
             task_def = config.TASK_DEFINITIONS[i]
             
+            row[f"{task_def['name']}_pred"] = int(pred[idx])
+            row[f"{task_def['name']}_pred_label"] = task_def['classes'][pred[idx]]
+            row[f"{task_def['name']}_prob"] = float(prob[idx, pred[idx]])
+            
             if mask[idx]:
-                row[f"{task_def['name']}_pred"] = pred[idx]
-                row[f"{task_def['name']}_true"] = target[idx]
-                row[f"{task_def['name']}_pred_label"] = task_def['classes'][pred[idx]]
+                row[f"{task_def['name']}_true"] = int(target[idx])
                 row[f"{task_def['name']}_true_label"] = task_def['classes'][target[idx]]
             else:
-                row[f"{task_def['name']}_pred"] = pred[idx]
                 row[f"{task_def['name']}_true"] = -1
-                row[f"{task_def['name']}_pred_label"] = task_def['classes'][pred[idx]]
                 row[f"{task_def['name']}_true_label"] = "缺失"
         
         predictions_data.append(row)
@@ -139,6 +144,36 @@ def save_predictions(pred_labels, target_labels, valid_masks, image_names, outpu
     df.to_csv(output_dir / "predictions.csv", index=False, encoding='utf-8-sig')
     
     return df
+
+
+def save_classification_reports(pred_labels, target_labels, valid_masks, output_dir):
+    report_dir = output_dir / "classification_reports"
+    report_dir.mkdir(exist_ok=True)
+    
+    all_reports = {}
+    
+    for i, (pred, target, mask) in enumerate(zip(pred_labels, target_labels, valid_masks)):
+        task_def = config.TASK_DEFINITIONS[i]
+        
+        if mask.sum() == 0:
+            continue
+        
+        pred_valid = pred[mask]
+        target_valid = target[mask]
+        
+        report = classification_report(
+            target_valid, pred_valid,
+            target_names=task_def['classes'],
+            zero_division=0,
+            output_dict=True
+        )
+        
+        all_reports[task_def['name']] = report
+        
+        report_df = pd.DataFrame(report).transpose()
+        report_df.to_csv(report_dir / f"{task_def['name']}_report.csv", encoding='utf-8-sig')
+    
+    return all_reports
 
 
 def create_visualization_samples(pred_labels, target_labels, valid_masks, image_names, output_dir, num_samples=20):
@@ -151,11 +186,12 @@ def create_visualization_samples(pred_labels, target_labels, valid_masks, image_
             1 for i, (pred, target, mask) in enumerate(zip(pred_labels, target_labels, valid_masks))
             if mask[idx] and pred[idx] == target[idx]
         )
-        correct_counts.append((idx, correct))
+        total_valid = sum(1 for i, (pred, target, mask) in enumerate(zip(pred_labels, target_labels, valid_masks)) if mask[idx])
+        correct_counts.append((idx, correct, total_valid))
     
-    correct_counts.sort(key=lambda x: x[1])
+    correct_counts.sort(key=lambda x: (x[1], -x[2]))
     
-    sample_indices = [idx for idx, _ in correct_counts[:num_samples]]
+    sample_indices = [idx for idx, _, _ in correct_counts[:num_samples]]
     
     for sample_idx, img_idx in enumerate(sample_indices):
         img_name = image_names[img_idx]
@@ -190,28 +226,39 @@ def create_visualization_samples(pred_labels, target_labels, valid_masks, image_
 
 
 def main():
+    parser = argparse.ArgumentParser(description='Inference and Evaluation for Multi-Task Tongue Classification')
+    parser.add_argument('--checkpoint', type=str, default=None, help='Path to checkpoint file')
+    parser.add_argument('--csv', type=str, default=str(config.CSV_PATH), help='Path to CSV file')
+    parser.add_argument('--image-dir', type=str, default=str(config.IMAGE_DIR), help='Path to image directory')
+    parser.add_argument('--batch-size', type=int, default=config.BATCH_SIZE, help='Batch size')
+    parser.add_argument('--num-samples', type=int, default=20, help='Number of visualization samples')
+    args = parser.parse_args()
+    
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Using device: {device}")
     
-    checkpoint_files = list(config.CHECKPOINT_DIR.glob("*.pth"))
-    if not checkpoint_files:
-        print("No checkpoint found! Please run train.py first.")
-        return
+    if args.checkpoint:
+        checkpoint_path = args.checkpoint
+    else:
+        checkpoint_files = list(config.CHECKPOINT_DIR.glob("*.pth"))
+        if not checkpoint_files:
+            print("No checkpoint found! Please run train.py first or specify --checkpoint.")
+            return
+        checkpoint_path = max(checkpoint_files, key=os.path.getmtime)
     
-    latest_checkpoint = max(checkpoint_files, key=os.path.getmtime)
-    print(f"Loading checkpoint: {latest_checkpoint}")
+    print(f"Loading checkpoint: {checkpoint_path}")
     
-    model = load_model(str(latest_checkpoint), device)
+    model = load_model(str(checkpoint_path), device)
     
     data_loader = get_full_dataset_loader(
-        csv_path=str(config.CSV_PATH),
-        image_dir=str(config.IMAGE_DIR),
-        batch_size=config.BATCH_SIZE,
+        csv_path=args.csv,
+        image_dir=args.image_dir,
+        batch_size=args.batch_size,
         num_workers=config.NUM_WORKERS
     )
     
     print(f"Running inference on {len(data_loader.dataset)} samples...")
-    pred_labels, target_labels, valid_masks, image_names = run_inference(model, data_loader, device)
+    pred_labels, pred_probs, target_labels, valid_masks, image_names = run_inference(model, data_loader, device)
     
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir = config.OUTPUT_DIR / f"inference_{timestamp}"
@@ -219,47 +266,54 @@ def main():
     
     metrics = compute_all_metrics(pred_labels, target_labels, valid_masks)
     
-    print("\n" + "=" * 60)
+    print("\n" + "=" * 70)
     print("Per-task Metrics:")
-    print("=" * 60)
+    print("=" * 70)
     
     metrics_summary = []
     for i, (task_def, task_metrics) in enumerate(zip(config.TASK_DEFINITIONS, metrics)):
         print(f"\n{task_def['name_cn']} ({task_def['name']}):")
-        print(f"  Accuracy:  {task_metrics['accuracy']:.4f}")
-        print(f"  F1 Score:  {task_metrics['f1']:.4f}")
-        print(f"  Precision: {task_metrics['precision']:.4f}")
-        print(f"  Recall:    {task_metrics['recall']:.4f}")
-        print(f"  Valid Samples: {task_metrics['valid_samples']}")
+        print(f"  Accuracy:     {task_metrics['accuracy']:.4f}")
+        print(f"  F1 (weighted):{task_metrics['f1_weighted']:.4f}")
+        print(f"  F1 (macro):   {task_metrics['f1_macro']:.4f}")
+        print(f"  Precision:    {task_metrics['precision']:.4f}")
+        print(f"  Recall:       {task_metrics['recall']:.4f}")
+        print(f"  Valid Samples:{task_metrics['valid_samples']}")
         
         metrics_summary.append({
             'task_name': task_def['name'],
             'task_name_cn': task_def['name_cn'],
             'accuracy': task_metrics['accuracy'],
-            'f1': task_metrics['f1'],
+            'f1_weighted': task_metrics['f1_weighted'],
+            'f1_macro': task_metrics['f1_macro'],
             'precision': task_metrics['precision'],
             'recall': task_metrics['recall'],
             'valid_samples': task_metrics['valid_samples']
         })
     
     avg_accuracy = np.mean([m['accuracy'] for m in metrics])
-    avg_f1 = np.mean([m['f1'] for m in metrics])
+    avg_f1_weighted = np.mean([m['f1_weighted'] for m in metrics])
+    avg_f1_macro = np.mean([m['f1_macro'] for m in metrics])
     avg_precision = np.mean([m['precision'] for m in metrics])
     avg_recall = np.mean([m['recall'] for m in metrics])
     
-    print("\n" + "=" * 60)
+    print("\n" + "=" * 70)
     print("Overall Metrics:")
-    print("=" * 60)
-    print(f"Average Accuracy:  {avg_accuracy:.4f}")
-    print(f"Average F1 Score:  {avg_f1:.4f}")
-    print(f"Average Precision: {avg_precision:.4f}")
-    print(f"Average Recall:    {avg_recall:.4f}")
+    print("=" * 70)
+    print(f"Average Accuracy:     {avg_accuracy:.4f}")
+    print(f"Average F1 (weighted):{avg_f1_weighted:.4f}")
+    print(f"Average F1 (macro):   {avg_f1_macro:.4f}")
+    print(f"Average Precision:    {avg_precision:.4f}")
+    print(f"Average Recall:       {avg_recall:.4f}")
     
     overall_metrics = {
         'average_accuracy': avg_accuracy,
-        'average_f1': avg_f1,
+        'average_f1_weighted': avg_f1_weighted,
+        'average_f1_macro': avg_f1_macro,
         'average_precision': avg_precision,
-        'average_recall': avg_recall
+        'average_recall': avg_recall,
+        'checkpoint': str(checkpoint_path),
+        'num_samples': len(image_names)
     }
     
     metrics_df = pd.DataFrame(metrics_summary)
@@ -271,18 +325,24 @@ def main():
     print("\nSaving confusion matrices...")
     save_confusion_matrices(pred_labels, target_labels, valid_masks, output_dir)
     
+    print("Saving classification reports...")
+    save_classification_reports(pred_labels, target_labels, valid_masks, output_dir)
+    
     print("Saving predictions...")
-    save_predictions(pred_labels, target_labels, valid_masks, image_names, output_dir)
+    save_predictions(pred_labels, pred_probs, target_labels, valid_masks, image_names, output_dir)
     
     print("Creating visualization samples...")
-    create_visualization_samples(pred_labels, target_labels, valid_masks, image_names, output_dir)
+    create_visualization_samples(pred_labels, target_labels, valid_masks, image_names, output_dir, args.num_samples)
     
-    print(f"\nInference completed!")
+    print(f"\n{'='*70}")
+    print("Inference completed!")
+    print(f"{'='*70}")
     print(f"Results saved to: {output_dir}")
     print(f"  - predictions.csv")
     print(f"  - metrics_summary.csv")
     print(f"  - overall_metrics.json")
     print(f"  - confusion_matrices/")
+    print(f"  - classification_reports/")
     print(f"  - visualizations/")
 
 
