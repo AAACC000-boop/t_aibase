@@ -1,0 +1,7 @@
+{
+  "average_accuracy": 0.4651880694923133,
+  "average_f1": 0.43844704550995484,
+  "average_precision": 0.6766593363669983,
+  "average_recall": 0.4651880694923133,
+  "checkpoint_path": "D:\\Workspace\\bz\\dsc\\t_ai2\\checkpoints\\run_20260320_225948\\last_model.pth"
+}
