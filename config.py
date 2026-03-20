@@ -108,6 +108,8 @@ TASK_NAMES = [task["name"] for task in TASK_DEFINITIONS]
 TASK_NAMES_CN = [task["name_cn"] for task in TASK_DEFINITIONS]
 NUM_CLASSES_PER_TASK = [task["num_classes"] for task in TASK_DEFINITIONS]
 
+# Model configuration
+MODEL_NAME = "convnextv2_tiny"
 IMAGE_SIZE = 224
 BATCH_SIZE = 32
 NUM_EPOCHS = 50
@@ -117,8 +119,26 @@ NUM_WORKERS = 4
 VAL_SPLIT = 0.2
 SEED = 42
 
+# Normalization parameters
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
+
+# Medical image preprocessing options
+ENABLE_COLOR_CORRECTION = True
+ENABLE_BRIGHTNESS_NORM = True
+ENABLE_WHITE_BALANCE = True
+
+# Loss configuration
+USE_CLASS_WEIGHTS = True
+USE_WEIGHTED_SAMPLER = True
+CLASS_WEIGHT_SMOOTHING = 0.1
+
+# Label smoothing for training
+LABEL_SMOOTHING = 0.1
+
+# Focal loss parameters for hard example mining
+FOCAL_LOSS_GAMMA = 2.0
+FOCAL_LOSS_ALPHA = 0.25
 
 for d in [CHECKPOINT_DIR, OUTPUT_DIR]:
     d.mkdir(parents=True, exist_ok=True)
