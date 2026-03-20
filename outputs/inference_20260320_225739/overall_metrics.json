@@ -1,0 +1,9 @@
+{
+  "average_accuracy": 0.9207275469844861,
+  "average_f1_weighted": 0.9203551665528878,
+  "average_f1_macro": 0.8836877719290078,
+  "average_precision": 0.9250360616431963,
+  "average_recall": 0.9207275469844861,
+  "checkpoint": "D:\\Workspace\\bz\\glm5\\t_ai2\\checkpoints\\best_model_convnextv2_tiny_20260320_225008.pth",
+  "num_samples": 199
+}
